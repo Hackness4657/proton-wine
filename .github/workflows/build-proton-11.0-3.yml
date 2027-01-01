@@ -1,0 +1,398 @@
+name: WinNative Proton 11.0-3 ARM64EC
+run-name: "WinNative Proton 11.0-3 ARM64EC — ${{ github.ref_name }} (${{ github.event_name }})"
+
+on:
+  push:
+    branches: [ proton_11.0-3 ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        # WinNative dedicated ARM64EC build only (skip x86_64 and Ludashi .wcp.xz).
+        arch: [aarch64]
+        api_level: [28]
+      fail-fast: false
+    
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+          df -h
+      
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      
+      - name: Set up build environment
+        run: |
+          # Runners pick an apt mirror from /etc/apt/apt-mirrors.txt; the EC2 one (us-east-2) has served
+          # these packages at about 100 kB/s and stalled this step for over an hour, the Azure one at 13 MB/s.
+          [ -f /etc/apt/apt-mirrors.txt ] && echo "http://azure.archive.ubuntu.com/ubuntu/" | sudo tee /etc/apt/apt-mirrors.txt
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            git \
+            wget \
+            curl \
+            unzip \
+            flex \
+            bison \
+            gettext \
+            autoconf \
+            automake \
+            libtool \
+            pkg-config \
+            mingw-w64 \
+            gcc-multilib \
+            g++-multilib \
+            libwayland-bin \
+            libfreetype6-dev \
+            libfreetype6-dev:i386 \
+            libpng-dev \
+            libpng-dev:i386 \
+            zlib1g-dev \
+            zlib1g-dev:i386
+      
+      - name: Download and extract termuxfs for ${{ matrix.arch }}
+        run: |
+          mkdir -p $HOME/termuxfs/${{ matrix.arch }}
+          cd $HOME/termuxfs/${{ matrix.arch }}
+          wget https://github.com/GameNative/termux-on-gha/releases/download/build-20260218/termuxfs-${{ matrix.arch }}.tar
+          tar -xf termuxfs-${{ matrix.arch }}.tar
+          ls -la $HOME/termuxfs/${{ matrix.arch }}/
+      
+      - name: Cache Android NDK
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/Android/Sdk/ndk/27.3.13750724
+          key: android-ndk-r27d
+      
+      - name: Set up Android NDK
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p $HOME/Android/Sdk/ndk
+          cd $HOME/Android/Sdk/ndk
+          wget https://dl.google.com/android/repository/android-ndk-r27d-linux.zip
+          unzip -q android-ndk-r27d-linux.zip
+          mv android-ndk-r27d 27.3.13750724
+      
+      - name: Cache LLVM MinGW toolchain
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64
+          key: bylaws-llvm-mingw-20250920
+      
+      - name: Set up LLVM MinGW toolchain
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p $HOME/toolchains
+          cd $HOME/toolchains
+          wget https://github.com/bylaws/llvm-mingw/releases/download/20250920/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64.tar.xz
+          tar -xf llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64.tar.xz
+      
+      - name: Autogen
+        run: |
+          bash build-scripts/build-step0-autogen.sh
+      
+      - name: Cache wine-tools
+        id: cache-wine-tools
+        uses: actions/cache@v4
+        with:
+          path: wine-tools
+          key: wine-tools-${{ hashFiles('configure.ac', 'configure', 'tools/**', 'android/patches/tools_*.patch', 'build-scripts/build-step0.sh') }}
+
+      - name: Install ccache
+        run: sudo apt-get update && sudo apt-get install -y ccache
+
+      # ccache — caches compiled objects across runs. Exact key (per-commit) = full warm restore on a
+      # re-run of the same commit; restore-keys pull the newest prior cache so an unchanged-source rebuild
+      # is near-instant. ccache self-validates staleness, so a rolling restore is safe.
+      - name: Cache ccache (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-p11-${{ matrix.arch }}-${{ matrix.api_level }}-${{ github.sha }}
+          restore-keys: |
+            ccache-p11-${{ matrix.arch }}-${{ matrix.api_level }}-
+
+      - name: Build wine-tools (step 0)
+        if: steps.cache-wine-tools.outputs.cache-hit != 'true'
+        run: |
+          bash build-scripts/build-step0.sh
+      
+      - name: Build sysvshm library for ${{ matrix.arch }}
+        if: matrix.arch == 'aarch64'
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh --build-sysvshm
+          else
+            bash build-scripts/build-step-arm64ec.sh --build-sysvshm
+          fi
+      
+      # Userspace ntsync (runtime OPT-IN via WINENTSYNC=1; esync stays the default).
+      # ntsync-android by Joshua Tam (joshuatam, GameNative), LGPL-3.0-only, pinned so a
+      # push to their master can never change what this layer links. Both legs link it.
+      - name: Check out ntsync-android (pinned 7ce6435)
+        uses: actions/checkout@v4
+        with:
+          repository: GameNative/ntsync-android
+          ref: 7ce6435e5979b1cb5341aa4b299f31e8937fe121
+          path: _deps/ntsync-android
+
+      - name: Set up Rust for ntsync-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Build ntsync-android library for ${{ matrix.arch }}
+        env:
+          NTSYNC_ANDROID_DIR: ${{ github.workspace }}/_deps/ntsync-android
+        run: |
+          test "$(git -C "$NTSYNC_ANDROID_DIR" rev-parse HEAD)" = 7ce6435e5979b1cb5341aa4b299f31e8937fe121
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh --build-ntsync-android
+          else
+            bash build-scripts/build-step-arm64ec.sh --build-ntsync-android
+          fi
+
+      - name: Configure build for ${{ matrix.arch }} (sdk${{ matrix.api_level }})
+        run: |
+          PAGES_FLAG=""
+          { [ "${{ matrix.arch }}" = "aarch64" ] || [ "${{ matrix.api_level }}" = "35" ]; } && PAGES_FLAG="--enable-16kb-pages"
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh $PAGES_FLAG --configure
+          else
+            bash build-scripts/build-step-arm64ec.sh $PAGES_FLAG --configure
+          fi
+      
+      - name: Build Proton for ${{ matrix.arch }} (sdk${{ matrix.api_level }})
+        run: |
+          PAGES_FLAG=""
+          { [ "${{ matrix.arch }}" = "aarch64" ] || [ "${{ matrix.api_level }}" = "35" ]; } && PAGES_FLAG="--enable-16kb-pages"
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh $PAGES_FLAG --build
+          else
+            bash build-scripts/build-step-arm64ec.sh $PAGES_FLAG --build
+          fi
+
+      - name: ccache stats (${{ matrix.arch }})
+        if: always()
+        run: ccache -s || true
+
+      - name: Install Proton for ${{ matrix.arch }} (sdk${{ matrix.api_level }})
+        run: |
+          PAGES_FLAG=""
+          { [ "${{ matrix.arch }}" = "aarch64" ] || [ "${{ matrix.api_level }}" = "35" ]; } && PAGES_FLAG="--enable-16kb-pages"
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh $PAGES_FLAG --install
+          else
+            bash build-scripts/build-step-arm64ec.sh $PAGES_FLAG --install
+          fi
+      
+      - name: Build the x86-64 server-browser front (aarch64 leg)
+        if: matrix.arch != 'x86_64'
+        run: |
+          # blsteambrowser.dll is plain x86-64 (NOT ARM64EC): loaded by lsteamclient.dll on 64-bit
+          # games so the browser's hot calls stay inside the x86 JIT. See lsteamclient/bl_browser_shim.c.
+          TC="$HOME/toolchains/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64/bin"
+          OUT="$HOME/compiled-files-aarch64/lib/wine/aarch64-windows"
+          "$TC/x86_64-w64-mingw32-clang" -O2 -shared -o blsteambrowser.dll lsteamclient/bl_browser_shim.c -lkernel32
+          file blsteambrowser.dll | grep -q 'x86-64' || { echo "FATAL: blsteambrowser.dll is not x86-64"; file blsteambrowser.dll; exit 1; }
+          "$TC/llvm-objdump" -p blsteambrowser.dll | grep -q 'bl_shim_create' || { echo "FATAL: bl_shim_create not exported"; exit 1; }
+          install -m 755 blsteambrowser.dll "$OUT/blsteambrowser.dll"
+          ls -la "$OUT/blsteambrowser.dll"
+      # Binary verification of the installed tree BEFORE packaging: refuses a layer that
+      # compiled fine but lost a feature (patch dropped, #ifdef'd out, wrong API level,
+      # wrong page alignment, skeleton tree from a failed make). See verify-layer.py.
+      - name: Verify layer binaries for ${{ matrix.arch }} (sdk${{ matrix.api_level }})
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            OUTPUT_DIR="$HOME/compiled-files-x86_64"
+          else
+            OUTPUT_DIR="$HOME/compiled-files-aarch64"
+          fi
+          # Every leg compiles against the android28 NDK target (true sdk28); the api_level 35
+          # leg only adds 16 KB linker alignment (mirrors PAGES_FLAG in the build-step scripts).
+          PAGES=4k; API=28
+          { [ "${{ matrix.arch }}" = "aarch64" ] || [ "${{ matrix.api_level }}" = "35" ]; } && PAGES=16k
+          GE=""; [ -d android/ge-patches/game-fixes ] && GE="--ge"
+          python3 build-scripts/verify-layer.py "$OUTPUT_DIR" --arch ${{ matrix.arch }} --api $API --pages $PAGES $GE
+
+      - name: Download prefixPack.txz for ${{ matrix.arch }}
+        run: |
+          # Pinned to GameNative/bionic-prefix-files @ 6286ac45 (2026-05-07, the files every
+          # shipped layer was built with) and sha256-checked: a push to their `main` must never
+          # change what our layer ships, and a truncated download must never be packaged.
+          PIN=6286ac456e4a8376e053ce1ce4f565bd37cc4af4
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            NAME=prefixPack-x86_64-11.txz
+            SHA=d8d1d8af905af40ae7f37114de1cf87575f88827fd8e2780cd2f92d7852a8ed0
+          else
+            NAME=prefixPack-arm64ec-11.txz
+            SHA=ade99dc80b17086a269c038c9bc50167902103a9a61df763cba4d613543ff12a
+          fi
+          wget --tries=5 --retry-connrefused --waitretry=10 "https://raw.githubusercontent.com/GameNative/bionic-prefix-files/$PIN/$NAME" -O $GITHUB_WORKSPACE/prefixPack.txz
+          echo "$SHA  $GITHUB_WORKSPACE/prefixPack.txz" | sha256sum -c -
+
+      - name: Carry the media registrations into the x86_64 prefix pack
+        if: matrix.arch == 'x86_64'
+        run: |
+          # The pinned x86_64 pack predates winegstreamer's and the byte-stream handlers'
+          # self-registration (no Media Foundation handler for .wmv/.mp4: cutscenes skipped);
+          # the arm64ec pack has them and the registry is architecture-neutral.
+          PIN=6286ac456e4a8376e053ce1ce4f565bd37cc4af4
+          SHA=ade99dc80b17086a269c038c9bc50167902103a9a61df763cba4d613543ff12a
+          wget --tries=5 --retry-connrefused --waitretry=10 "https://raw.githubusercontent.com/GameNative/bionic-prefix-files/$PIN/prefixPack-arm64ec-11.txz" -O prefixPack-donor.txz
+          echo "$SHA  prefixPack-donor.txz" | sha256sum -c -
+          python3 android/prefixpack-media-registry.py $GITHUB_WORKSPACE/prefixPack.txz prefixPack-donor.txz prefixPack-fixed.txz
+          tar -xJOf prefixPack-fixed.txz .wine/system.reg | grep -q 'ByteStreamHandlers\\\\.wmv' || { echo "no .wmv handler in the patched pack"; exit 1; }
+          mv prefixPack-fixed.txz $GITHUB_WORKSPACE/prefixPack.txz
+          rm -f prefixPack-donor.txz
+      
+      - name: Register the layer's Windows Runtime classes in the prefix pack
+        run: |
+          # The pinned packs predate the WinRT classes this Wine adds (PropertySet, Storage.Streams,
+          # DispatcherQueueController, MediaPlayer, ...); wineboot's first-launch update writes them
+          # to Wow6432Node only on arm64ec, so 64-bit games could not activate them (Xbox sign-in).
+          # Read the class names from this build's own DLLs and register them in both views.
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            OUTPUT_DIR="$HOME/compiled-files-x86_64"; PE64=x86_64-windows
+          else
+            OUTPUT_DIR="$HOME/compiled-files-aarch64"; PE64=aarch64-windows
+          fi
+          python3 android/prefixpack-winrt-registry.py $GITHUB_WORKSPACE/prefixPack.txz \
+            "$OUTPUT_DIR/lib/wine/$PE64" "$OUTPUT_DIR/lib/wine/i386-windows" prefixPack-winrt.txz
+          for k in '[Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Foundation.Collections.PropertySet]' \
+                   '[Software\\Wow6432Node\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Foundation.Collections.PropertySet]'; do
+            tar -xJOf prefixPack-winrt.txz .wine/system.reg | grep -qF "$k" || { echo "FATAL: $k missing from the patched pack"; exit 1; }
+          done
+          mv prefixPack-winrt.txz $GITHUB_WORKSPACE/prefixPack.txz
+
+      - name: Bundle Adreno 830/831 Banners-AIO Wayland Turnip ICD
+        if: matrix.arch == 'aarch64'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/wayland-turnip
+          curl -fL --retry 3 -o /tmp/wayland-turnip/banners-aio-wayland.zip \
+            "https://github.com/The412Banner/Banners-Turnip/releases/download/v27.0.0-20270101-r2/Turnip-v27.0.0-20270101-r2-Banners-AIO-Wayland.zip"
+          echo "38701b23f2a6d863d944d21d87a8367bdb3928e0f0d12650cd36a5e75de74be0  /tmp/wayland-turnip/banners-aio-wayland.zip" | sha256sum -c -
+          unzip -o -q /tmp/wayland-turnip/banners-aio-wayland.zip -d /tmp/wayland-turnip/unpacked
+          install -m 755 /tmp/wayland-turnip/unpacked/libvulkan_freedreno.so \
+            "$HOME/compiled-files-aarch64/lib/libvulkan_freedreno_wayland.so"
+          if [ -f /tmp/wayland-turnip/unpacked/libdrm.so ]; then
+            install -m 755 /tmp/wayland-turnip/unpacked/libdrm.so \
+              "$HOME/compiled-files-aarch64/lib/libdrm.so"
+          fi
+          ls -lh "$HOME/compiled-files-aarch64/lib/libvulkan_freedreno_wayland.so"
+
+      - name: Generate profile.json
+        run: |
+          cat > "$GITHUB_WORKSPACE/profile.json" << 'EOF'
+          {
+            "type": "Proton",
+            "versionName": "11.0-3-WinNative-arm64ec",
+            "versionCode": 1,
+            "official": true,
+            "description": "WinNative Proton 11.0-3 ARM64EC — Valve Proton 11.0-3 (msedgewebview2 --no-sandbox ARM fix) + Bionic v21 (X11/Wayland, DirectAudio, FEX unixlib loader, 16 KB DLL alignment) + GE-Proton 11-16 FF14 fixes (wininet Max-Age cookie persistence, Win32_PnPEntity stale device filter, keyboard-joystick filter) + Banners-AIO Wayland Turnip (Adreno 830/831).",
+            "files": [],
+            "wine": {
+              "binPath": "bin",
+              "libPath": "lib",
+              "prefixPack": "prefixPack.txz"
+            }
+          }
+          EOF
+          cat "$GITHUB_WORKSPACE/profile.json"
+
+      - name: Package WinNative Proton 11.0-3 ARM64EC WCP
+        run: |
+          set -euo pipefail
+          OUTPUT_DIR="$HOME/compiled-files-aarch64"
+          cd "$OUTPUT_DIR"
+          cp "$GITHUB_WORKSPACE/prefixPack.txz" .
+          cp "$GITHUB_WORKSPACE/profile.json" .
+          tar -I 'zstd -T0 -19' -cf winnative-proton-11.0-3-arm64ec.wcp bin lib share prefixPack.txz profile.json
+          mv winnative-proton-11.0-3-arm64ec.wcp "$GITHUB_WORKSPACE/"
+
+      - name: Verify wcp archive
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          WCP="winnative-proton-11.0-3-arm64ec.wcp"
+          echo "== $WCP ($(stat -c %s "$WCP") bytes)"
+          tar -I zstd -tf "$WCP" > wcp.lst
+          for e in profile.json prefixPack.txz bin/wine lib/wine/aarch64-unix/ntdll.so lib/wine/aarch64-unix/win32u.so lib/wine/aarch64-unix/winewayland.so lib/libvulkan_freedreno_wayland.so share/wine/wine.inf; do
+            grep -qx -- "$e" wcp.lst || { echo "FATAL: $e missing from $WCP"; exit 1; }
+          done
+          tar -I zstd -xf "$WCP" -O profile.json > wcp-profile.json
+          cmp wcp-profile.json profile.json || { echo "FATAL: profile.json inside $WCP differs from the generated one"; exit 1; }
+          python3 -c 'import json; p=json.load(open("wcp-profile.json")); print("   type=%s versionName=%s versionCode=%s official=%s" % (p["type"], p["versionName"], p["versionCode"], p.get("official")))'
+          echo "   $(wc -l < wcp.lst) entries; ok"
+
+      - name: Verify lsteamclient in the wcp
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          fail=0
+          WCP="winnative-proton-11.0-3-arm64ec.wcp"
+          echo "== $WCP"
+          tar -I zstd -tvf "$WCP" > wcp-v.lst
+          awk '{print $6}' wcp-v.lst | sed 's#^\./##' > wcp.lst
+          if grep -qiE '(^|/)steam\.exe$' wcp.lst; then echo "FATAL: steam.exe present in $WCP"; grep -iE '(^|/)steam\.exe$' wcp.lst; fail=1; fi
+          for e in lib/wine/aarch64-windows/lsteamclient.dll lib/wine/i386-windows/lsteamclient.dll lib/wine/aarch64-unix/lsteamclient.so lib/wine/aarch64-windows/blsteambrowser.dll; do
+            if grep -qx -- "$e" wcp.lst; then
+              echo "   OK $e $(awk -v p="$e" '{f=$6; sub(/^\.\//,"",f); if (f==p) print $3}' wcp-v.lst) B"
+            else echo "FATAL: $e missing from $WCP"; fail=1; fi
+          done
+          sha256sum "$WCP" | tee "${WCP}.sha256"
+          echo "   wcp size $(stat -c %s "$WCP") B"
+          exit $fail
+
+      - name: Upload WinNative Proton 11.0-3 ARM64EC artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: winnative-proton-11.0-3-arm64ec
+          path: |
+            winnative-proton-11.0-3-arm64ec.wcp
+            winnative-proton-11.0-3-arm64ec.wcp.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          TAG="winnative-proton-11.0-3-v1"
+          SHA="$(awk '{print $1}' winnative-proton-11.0-3-arm64ec.wcp.sha256)"
+          NOTES="## WinNative Proton 11.0-3 ARM64EC (v1)
+
+- **Base**: Valve Proton 11.0-3 (\`msedgewebview2.exe --no-sandbox\` ARM fix) + Bionic v21 (\`The412Banner/proton-wine@b8a7636b52\`, X11 + Wayland, DirectAudio, FEX unixlib loader, 16 KB DLL alignment)
+- **FF14 Patches (from GE-Proton 11-16)**:
+  1. \`wininet\`: persist cookies with \`Max-Age\` only (remembers Square Enix ID in FF14 launcher)
+  2. \`wbemprox\`: omit disconnected devices from \`Win32_PnPEntity\` (FF14 controller detection fix)
+  3. \`winebus\`: ignore virtual joystick interfaces exposed by analog keyboards (prevents stealing XInput slot 0 in FF14)
+- **Wayland Turnip**: \`Turnip-v27.0.0-20270101-r2-Banners-AIO-Wayland\` (supports Adreno 831 XREAL Aura & Adreno 830 Z Fold 7)
+- **SHA-256**: \`${SHA}\`"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "WinNative Proton 11.0-3 ARM64EC (v1)" --notes "$NOTES"
+            gh release upload "$TAG" winnative-proton-11.0-3-arm64ec.wcp winnative-proton-11.0-3-arm64ec.wcp.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" winnative-proton-11.0-3-arm64ec.wcp winnative-proton-11.0-3-arm64ec.wcp.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "WinNative Proton 11.0-3 ARM64EC (v1)" \
+              --notes "$NOTES"
+          fi
