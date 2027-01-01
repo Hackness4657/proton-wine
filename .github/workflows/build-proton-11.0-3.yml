@@ -378,21 +378,24 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           TAG="winnative-proton-11.0-3-v1"
           SHA="$(awk '{print $1}' winnative-proton-11.0-3-arm64ec.wcp.sha256)"
-          NOTES="## WinNative Proton 11.0-3 ARM64EC (v1)
+          cat > release-notes.md <<EOF
+          ## WinNative Proton 11.0-3 ARM64EC (v1)
 
-- **Base**: Valve Proton 11.0-3 (\`msedgewebview2.exe --no-sandbox\` ARM fix) + Bionic v21 (\`The412Banner/proton-wine@b8a7636b52\`, X11 + Wayland, DirectAudio, FEX unixlib loader, 16 KB DLL alignment)
-- **FF14 Patches (from GE-Proton 11-16)**:
-  1. \`wininet\`: persist cookies with \`Max-Age\` only (remembers Square Enix ID in FF14 launcher)
-  2. \`wbemprox\`: omit disconnected devices from \`Win32_PnPEntity\` (FF14 controller detection fix)
-  3. \`winebus\`: ignore virtual joystick interfaces exposed by analog keyboards (prevents stealing XInput slot 0 in FF14)
-- **Wayland Turnip**: \`Turnip-v27.0.0-20270101-r2-Banners-AIO-Wayland\` (supports Adreno 831 XREAL Aura & Adreno 830 Z Fold 7)
-- **SHA-256**: \`${SHA}\`"
+          - **Base**: Valve Proton 11.0-3 (\`msedgewebview2.exe --no-sandbox\` ARM fix) + Bionic v21 (\`The412Banner/proton-wine@b8a7636b52\`, X11 + Wayland, DirectAudio, FEX unixlib loader, 16 KB DLL alignment)
+          - **FF14 Patches (from GE-Proton 11-16)**:
+            1. \`wininet\`: persist cookies with \`Max-Age\` only (remembers Square Enix ID in FF14 launcher)
+            2. \`wbemprox\`: omit disconnected devices from \`Win32_PnPEntity\` (FF14 controller detection fix)
+            3. \`winebus\`: ignore virtual joystick interfaces exposed by analog keyboards (prevents stealing XInput slot 0 in FF14)
+          - **Wayland Turnip**: \`Turnip-v27.0.0-20270101-r2-Banners-AIO-Wayland\` (supports Adreno 831 XREAL Aura & Adreno 830 Z Fold 7)
+          - **SHA-256**: \`${SHA}\`
+          EOF
+          sed -i 's/^          //' release-notes.md
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "WinNative Proton 11.0-3 ARM64EC (v1)" --notes "$NOTES"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "WinNative Proton 11.0-3 ARM64EC (v1)" --notes-file release-notes.md
             gh release upload "$TAG" winnative-proton-11.0-3-arm64ec.wcp winnative-proton-11.0-3-arm64ec.wcp.sha256 --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" winnative-proton-11.0-3-arm64ec.wcp winnative-proton-11.0-3-arm64ec.wcp.sha256 \
               --repo "$GITHUB_REPOSITORY" \
               --title "WinNative Proton 11.0-3 ARM64EC (v1)" \
-              --notes "$NOTES"
+              --notes-file release-notes.md
           fi
